@@ -6,6 +6,12 @@ import { PastorRemote } from './components/PastorRemote';
 import { RemotePairingModal } from './components/RemotePairingModal';
 import { soundEngine } from './utils/soundEngine';
 import { buildRandomGodlySequence } from './utils/godlyWords';
+import {
+  detectRemoteTransport,
+  getOrCreateRoomId,
+  publishCloudMessage,
+  subscribeCloudRoom,
+} from './utils/remoteBridge';
 import './App.css';
 
 const STORAGE_KEY = 'gvc_launch_settings_v1';
@@ -93,6 +99,9 @@ function ProjectorApp() {
   const [remoteCount, setRemoteCount] = useState(0);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [customAudioName, setCustomAudioName] = useState('');
+  const [roomId] = useState(getOrCreateRoomId);
+  const remoteModeRef = useRef('local');
+  const latestStateRef = useRef({ phase: 'idle', secondsLeft: settings.countdownSeconds });
 
   const introTimeoutRef = useRef(null);
   const countdownTimerRef = useRef(null);
@@ -212,7 +221,7 @@ function ProjectorApp() {
 
               // 3. Then slowly part the royal velvet curtains (6.5s) to unveil the live website!
               nameRevealTimeoutRef.current = setTimeout(() => {
-                soundEngine.setFireworksVolume(0.6);
+                soundEngine.setFireworksVolume(0.78);
                 setRedirectLeft(settings.redirectDelay);
                 setRedirectPaused(false);
                 setPhase('revealed');
@@ -254,14 +263,20 @@ function ProjectorApp() {
     };
   }, []);
 
-  // Connect to local Wi-Fi Pastor Remote SSE channel (with auto-reconnect)
+  // Keep latest state ref for replying to Pastor Remote cloud handshakes
+  useEffect(() => {
+    latestStateRef.current = { phase, secondsLeft };
+  }, [phase, secondsLeft]);
+
+  // Connect to Pastor Remote channel (Local Wi-Fi SSE on dev/preview, Cloud ntfy.sh SSE on live Vercel!)
   useEffect(() => {
     let es = null;
     let reconnectTimer = null;
     let active = true;
 
-    const connect = () => {
+    const startLocal = () => {
       if (!active) return;
+      remoteModeRef.current = 'local';
       es = new EventSource('/api/remote/events?role=projector');
 
       es.onmessage = (event) => {
@@ -282,28 +297,84 @@ function ProjectorApp() {
       };
 
       es.onerror = () => {
-        es.close();
-        reconnectTimer = setTimeout(connect, 2000);
+        es?.close();
+        reconnectTimer = setTimeout(startLocal, 2000);
       };
     };
 
-    connect();
+    const startCloud = () => {
+      if (!active) return;
+      remoteModeRef.current = 'cloud';
+      es = subscribeCloudRoom(
+        roomId,
+        (msg) => {
+          if (msg.from !== 'remote') return;
+          setRemoteCount((c) => Math.max(1, c));
+
+          if (msg.type === 'hello' || msg.type === 'ping') {
+            publishCloudMessage(roomId, {
+              from: 'projector',
+              type: 'hello',
+              ...latestStateRef.current,
+              ts: Date.now(),
+            }).catch(() => {});
+          } else if (msg.type === 'trigger') {
+            if (msg.action === 'launch') {
+              startLaunchRef.current?.();
+            } else if (msg.action === 'reset') {
+              resetLaunchRef.current?.();
+            }
+          }
+        },
+        () => {
+          publishCloudMessage(roomId, {
+            from: 'projector',
+            type: 'hello',
+            ...latestStateRef.current,
+            ts: Date.now(),
+          }).catch(() => {});
+        },
+        () => {
+          es?.close();
+          reconnectTimer = setTimeout(startCloud, 2200);
+        }
+      );
+    };
+
+    detectRemoteTransport().then(({ mode }) => {
+      if (!active) return;
+      if (mode === 'local') {
+        startLocal();
+      } else {
+        startCloud();
+      }
+    });
 
     return () => {
       active = false;
       clearTimeout(reconnectTimer);
       if (es) es.close();
     };
-  }, []);
+  }, [roomId]);
 
   // Broadcast live projector phase & countdown to Pastor's phone remote
   useEffect(() => {
-    fetch('/api/remote/status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phase, secondsLeft }),
-    }).catch(() => {});
-  }, [phase, secondsLeft]);
+    if (remoteModeRef.current === 'cloud') {
+      publishCloudMessage(roomId, {
+        from: 'projector',
+        type: 'status',
+        phase,
+        secondsLeft,
+        ts: Date.now(),
+      }).catch(() => {});
+    } else {
+      fetch('/api/remote/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phase, secondsLeft }),
+      }).catch(() => {});
+    }
+  }, [phase, secondsLeft, roomId]);
 
   useEffect(() => {
     if (phase !== 'revealed' || !screenOpened || !settings.autoRedirect || redirectPaused) {
@@ -426,13 +497,9 @@ function ProjectorApp() {
         <StageCurtain opening={phase === 'revealed'} websiteUrl={fullUrl} />
       )}
 
-      {/* Fireworks Celebration Layer (auto-stops once live website is fully open for zero lag) */}
+      {/* Fireworks Celebration Layer — keeps bursting continuously all the way until direct redirect! */}
       <CelebrationCanvas
-        active={
-          phase === 'burst' ||
-          phase === 'nameReveal' ||
-          (phase === 'revealed' && !screenOpened)
-        }
+        active={phase === 'burst' || phase === 'nameReveal' || phase === 'revealed'}
         intensity={phase === 'revealed' ? 'celebrate' : 'grand'}
       />
 
@@ -993,6 +1060,7 @@ function ProjectorApp() {
         remoteCount={remoteCount}
         audioUnlocked={audioUnlocked}
         onUnlockAudio={handleUnlockAudio}
+        roomId={roomId}
       />
     </main>
   );

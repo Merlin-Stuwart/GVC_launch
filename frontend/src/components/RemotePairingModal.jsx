@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
+import { detectRemoteTransport } from '../utils/remoteBridge';
 
 export function RemotePairingModal({
   open,
@@ -7,7 +8,9 @@ export function RemotePairingModal({
   remoteCount,
   audioUnlocked,
   onUnlockAudio,
+  roomId,
 }) {
+  const [transportMode, setTransportMode] = useState('cloud');
   const [info, setInfo] = useState(null);
   const [selectedIp, setSelectedIp] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -17,36 +20,29 @@ export function RemotePairingModal({
     if (!open) return;
     let active = true;
 
-    fetch('/api/remote/info')
-      .then((res) => res.json())
-      .then((data) => {
-        if (!active) return;
-        setInfo(data);
-        setSelectedIp(data.primaryIp || 'localhost');
-      })
-      .catch(() => {
-        if (!active) return;
-        const fallback = `${window.location.origin}/?mode=remote`;
-        setInfo({
-          ips: [window.location.hostname],
-          primaryIp: window.location.hostname,
-          port: window.location.port || '5173',
-          remoteUrl: fallback,
-        });
-        setSelectedIp(window.location.hostname);
-      });
+    detectRemoteTransport().then(({ mode, info: localInfo }) => {
+      if (!active) return;
+      setTransportMode(mode);
+      if (mode === 'local' && localInfo) {
+        setInfo(localInfo);
+        setSelectedIp(localInfo.primaryIp || 'localhost');
+      } else {
+        setInfo(null);
+      }
+    });
 
     return () => {
       active = false;
     };
   }, [open]);
 
-  const activeRemoteUrl = info
-    ? `http://${selectedIp || info.primaryIp}:${info.port}/?mode=remote`
-    : '';
+  const activeRemoteUrl =
+    transportMode === 'local' && info
+      ? `http://${selectedIp || info.primaryIp}:${info.port}/?mode=remote`
+      : `${window.location.origin}/?mode=remote&room=${encodeURIComponent(roomId)}`;
 
   useEffect(() => {
-    if (!activeRemoteUrl) return;
+    if (!open || !activeRemoteUrl) return;
     let active = true;
     QRCode.toDataURL(activeRemoteUrl, {
       width: 240,
@@ -64,7 +60,7 @@ export function RemotePairingModal({
     return () => {
       active = false;
     };
-  }, [activeRemoteUrl]);
+  }, [open, activeRemoteUrl]);
 
   if (!open) return null;
 
@@ -119,7 +115,7 @@ export function RemotePairingModal({
           </button>
         </div>
 
-        {/* Offline Scannable QR Code */}
+        {/* Scannable QR Code */}
         <div className="qr-showcase">
           {qrDataUrl ? (
             <img src={qrDataUrl} alt="Scan with Pastor's phone" className="qr-image" />
@@ -131,8 +127,8 @@ export function RemotePairingModal({
           </p>
         </div>
 
-        {/* Network Selector (if laptop has multiple Wi-Fi/LAN adapters) */}
-        {info && info.ips && info.ips.length > 1 && (
+        {/* Network Selector (only in local Wi-Fi dev mode when multiple adapters exist) */}
+        {transportMode === 'local' && info && info.ips && info.ips.length > 1 && (
           <div className="settings-group">
             <span className="settings-label">Select Church Wi-Fi / Hotspot IP</span>
             <div className="preset-chips">
@@ -152,7 +148,11 @@ export function RemotePairingModal({
 
         {/* Direct Link + Copy */}
         <div className="settings-group">
-          <span className="settings-label">Remote Link (Same Wi-Fi / Hotspot)</span>
+          <span className="settings-label">
+            {transportMode === 'local'
+              ? 'Local Wi-Fi Remote Link'
+              : 'Live Internet Remote Link (Works On Wi-Fi & 4G/5G)'}
+          </span>
           <div className="copy-url-row">
             <input
               type="text"
@@ -168,9 +168,17 @@ export function RemotePairingModal({
 
         {/* Stage Checklist */}
         <ol className="stage-checklist">
-          <li>Connect Tech Room Laptop &amp; Pastor&apos;s Phone to the <strong>same Wi-Fi or Phone Hotspot</strong>.</li>
-          <li>Scan this QR code on Pastor&apos;s Phone/iPad — verify <strong>Connected To Projector</strong> turns green.</li>
-          <li>Press <strong>Projector (`F`)</strong> on this laptop. When Pastor taps <strong>LAUNCH</strong> on stage, the show begins instantly!</li>
+          <li>
+            Scan this QR code on Pastor&apos;s Phone/iPad — verify{' '}
+            <strong>Connected To Projector</strong> turns green.
+          </li>
+          <li>
+            Ensure <strong>Speaker Audio Ready ✓</strong> is green on this laptop.
+          </li>
+          <li>
+            Press <strong>Projector (`F`)</strong>. When Pastor taps <strong>LAUNCH</strong> on
+            stage, the countdown &amp; fireworks begin instantly!
+          </li>
         </ol>
       </div>
     </div>
